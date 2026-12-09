@@ -1,32 +1,31 @@
 // Launch sniper with a rug filter, for agent-fun/replay/v2 (pump.fun bonding curves).
 //
-// Every coin is watched from its CreateEvent. In its first slots the bot reads the opening tape:
-// how big the creator's own buy was, how many other wallets piled in with it (a launch bundled by
-// many wallets in its first slot is usually the creator's cluster waiting to dump), whether the
-// creator has already sold, and how much real SOL the curve holds. It buys only launches that pass,
-// takes profit fast (tpBps), cuts losers (slBps), never holds past maxHold slots, and leaves at once
-// when the creator sells. The DEFAULT_PARAMS are the starting settings; the other knobs (adds,
-// partial take-profit, flow and run-up filters, trailing stop) default to off and exist for research
-// with tools/sim.ts and tools/grid.ts. A pure function of the batches it is fed: no clock, no
-// randomness, no I/O.
+// The bot watches every new curve from its CreateEvent. In a launch's first slots it reads the
+// opening tape: how much the creator bought for themself, how many unrelated wallets piled in
+// alongside, whether the creator has already sold, and how much real SOL the curve holds. It only
+// buys a launch that looks like a real one, takes profit fast, cuts losers fast, never holds past
+// a short window, and gets out at once when the creator sells. The settings below are the tuned
+// ones; the other knobs (adds, partial take-profit, flow and run-up filters, trailing stop) exist
+// for research with tools/sim.ts and tools/grid.ts. A pure function of the batches it is fed: no
+// clock, no randomness, no I/O.
 //
-// Built from the Winner Analysis pattern for this bounty: burst-momentum / slot-zero entry, pyramid
-// adds into strength, profit-lock / fast TP, pre-grad harvest, self-impact ceiling (size cap vs real
-// reserves), drawdown-scaled stake, two-sided flow filter. Prior-edition lesson (#189): the house
-// momentum reference loses ~-9.6 SOL on dev, the house sniper is near breakeven (-0.49 SOL), and
+// Built from the Winner Analysis pattern for this bounty: burst-momentum / slot-zero entry, profit
+// lock / fast TP, pre-grad harvest, self-impact ceiling (size capped against real reserves),
+// drawdown-scaled stake, two-sided flow filter. Prior-edition lesson (#189): the house momentum
+// reference loses about -9.6 SOL on dev, the house sniper is near breakeven (-0.49 SOL), and
 // runner / pre-grad legs HURT on dev, so this bot keeps the sniper core tight and does not chase
 // runners or pre-grad surges. The final is graded on a FRESH 6h window, so robustness beats
-// dev-window fitting: validate with grade-local --stress and the pilot sim.
+// dev-window fitting.
 //
-// TUNED DEFAULTS (tools/sim.ts + tools/grid.ts, dev dataset b661ceee): the selective entry is the
-// whole edge. Requiring >=3 distinct non-creator buyers AND a +20% runup (minRunupBps 12000) in
-// the first 10 slots cuts the loss from -0.49 SOL (loose defaults) to -0.23 SOL and drops mints
-// from 353 to 87 while keeping guardrail margin (87 mints, 366 fills, maxDD 2.5%). TP +30% /
-// SL -12% / 10-slot hold is the best exit found; longer holds, wider trails, pyramid adds, and
-// the reversion/momentum families all score worse on this window (reversion -3.78, house momentum
-// -9.6). Net PnL is slightly negative on dev (-0.23 SOL) but near breakeven with a very low
-// drawdown; the param region is flat (many nearby combos give -0.23 to -0.25), which is good for
-// robustness on the fresh final window.
+// TUNED SETTINGS (tools/sim.ts + tools/grid.ts, dev dataset b661ceee): the selective entry is the
+// whole edge. Requiring at least 3 distinct non-creator buyers AND a +20% runup (minRunupBps
+// 12000) in the first 10 slots cuts the loss from -0.49 SOL (loose defaults) to -0.23 SOL and
+// drops mints from 353 to 87 while keeping guardrail margin (87 mints, 366 fills, maxDD 2.5%.
+// TP +30% / SL -12% / 10-slot hold is the best exit found; longer holds, wider trails, pyramid
+// adds, and the reversion/momentum families all score worse on this window (reversion -3.78,
+// house momentum -9.6). Net PnL is slightly negative on dev (-0.23 SOL) but near breakeven with
+// a very low drawdown; the param region is flat (many nearby combos give -0.23 to -0.25), which
+// is good for robustness on the fresh final window.
 
 import { BPS, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/agentfun-bot.ts';
 
@@ -41,7 +40,7 @@ export interface Params {
   minBuyLamports: number;
   /** Buys after the first one, each on a later batch, while the coin keeps qualifying. */
   maxAdds: number;
-  /** An add needs the price at least this far (bps) above the previous buy's decision price (negative: at most this far below). */
+  /** An add needs the price at least this far (bps) above the previous buy's decision price. */
   addStepBps: number;
   /** An add waits this many slots after the previous buy was decided. */
   addDelay: number;
@@ -67,49 +66,47 @@ export interface Params {
   /** Price now over the create price, as bps: window. */
   minRunupBps: number;
   maxRunupBps: number;
-  /** The recent-flow window (slots) and what it must show. */
+  /** Slots of tape the recent-flow window covers. */
   flowWindow: number;
+  /** Recent net flow must be at least this (lamports, may be negative). */
   minFlowLamports: number;
+  /** Distinct non-creator buyers in the recent-flow window, at least. */
   minRecentBuyers: number;
-  /** Creator sold before entry: skip the coin. */
+  /** Refuse a launch whose creator has sold (and never add to one). */
   skipDevSold: boolean;
-  /** Slippage allowed on buys (bps): a buy whose price jumps more than this in the latency is refused. */
+  /** Slippage tolerance on buys (bps). */
   buySlippageBps: number;
-  /** First take-profit: sell tp1PartBps of the position once it is worth tp1Bps over its cost. */
+  /** First take-profit level (bps over cost) and the share of the position it sells. */
   tp1Bps: number;
   tp1PartBps: number;
-  /** After the first take-profit, the rest stops out at this much under its cost (bps; negative = above). */
+  /** Stop loss (bps under cost) once the first take-profit has been taken. */
   slAfterTp1Bps: number;
-  /** Exit when the position is worth this much over its cost (bps). */
+  /** Take-profit level (bps over cost) for the whole position. */
   tpBps: number;
-  /** Exit when it is worth this much under its cost (bps). */
+  /** Stop loss (bps under cost) for the whole position. */
   slBps: number;
-  /** Trailing stop: once up at least trailArmBps, exit on a fall of trailBps from the best value. */
+  /** The trailing stop arms once value reached cost * (1 + trailArmBps) and exits at trailBps below the peak. */
   trailArmBps: number;
   trailBps: number;
-  /** Exit after holding this many slots. */
+  /** Exit after holding this many slots regardless. */
   maxHold: number;
-  /** Exit when the creator sells while held. */
+  /** Leave at once when the creator sells (unless they had already sold at open). */
   exitOnDevSell: boolean;
-  /** Exit when no trade has hit the coin for this many slots. */
+  /** Exit when no trade has been seen on the coin for this many slots. */
   staleSlots: number;
-  /** Exit when the recent net flow falls below minus this many lamports. */
+  /** Exit when the recent net flow falls below minus this (lamports). */
   exitFlowLamports: number;
-  /**
-   * Guardrail pacing: the run must make enough fills. When the bot's filled-order count runs behind
-   * fillTarget prorated over the window (windowSeconds of block time from the first event), each
-   * order is split into pieces sent in the same reply (baseSplit normally, up to maxSplit): the
-   * pieces fill at the same price as the whole order (the replay applies them in turn), cost one
-   * extra tx fee each, and a failed tx then stalls only part of the order.
-   */
+  /** Fill-count target the order-splitting paces toward over windowSeconds. */
   fillTarget: number;
   windowSeconds: number;
+  /** How many pieces an order is split into at base, and at most when fills lag the pace. */
   baseSplit: number;
   maxSplit: number;
-  /** Smallest buy piece worth sending (lamports). */
+  /** Smallest piece worth sending when splitting an order. */
   minPieceLamports: number;
 }
 
+// Tuned on the dev window; see the header note for what the tuning found.
 export const DEFAULT_PARAMS: Params = {
   minAge: 0,
   maxAge: 10,
@@ -154,16 +151,16 @@ export const DEFAULT_PARAMS: Params = {
   minPieceLamports: 2_000_000,
 };
 
-/** One trade on a coin's opening tape, kept for the recent-flow window. */
-interface TapeTick {
+/** One trade on a launch's opening tape, kept for the recent-flow window. */
+interface Tick {
   slot: number;
   isBuy: boolean;
   sol: bigint;
   user: Pubkey;
 }
 
-/** Everything the bot remembers about one coin it has seen. */
-interface CoinTape {
+/** Everything the bot remembers about one launch it has seen. */
+interface Launch {
   mint: Pubkey;
   createSlot: number;
   creator: Pubkey;
@@ -179,7 +176,7 @@ interface CoinTape {
   devSold: boolean;
   lastTradeSlot: number;
   /** Trades of the last flowWindow slots (older ones dropped as new ones come). */
-  recent: TapeTick[];
+  recent: Tick[];
   buysSent: number;
   spentSent: bigint;
   /** Decision price (vq/vt as a pair) of the last buy sent. */
@@ -192,7 +189,7 @@ interface CoinTape {
 }
 
 /** A position the bot opened, with the bookkeeping its exits need. */
-interface OpenPosition {
+interface Held {
   openedSlot: number;
   txPaid: bigint;
   best: bigint;
@@ -207,7 +204,7 @@ export interface Strategy {
 const FEE_BPS = 125n;
 
 /** What selling `tokens` against (vq, vt) would pay after curve fees (protocol + creator, 95 + 30 bps). */
-function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
+function netProceeds(tokens: bigint, vq: bigint, vt: bigint): bigint {
   if (tokens <= 0n || vt <= 0n) return 0n;
   const q = (tokens * vq) / (vt + tokens);
   return q - (q * FEE_BPS + BPS - 1n) / BPS;
@@ -215,28 +212,28 @@ function sellValue(tokens: bigint, vq: bigint, vt: bigint): bigint {
 
 export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
   const P = params;
-  const coins = new Map<Pubkey, CoinTape>();
-  const held = new Map<Pubkey, OpenPosition>();
+  const launches = new Map<Pubkey, Launch>();
+  const open = new Map<Pubkey, Held>();
   /** Mints with a sell in flight. */
-  const selling = new Set<Pubkey>();
+  const exiting = new Set<Pubkey>();
   const stake = BigInt(P.stakeLamports);
   const minBuy = BigInt(P.minBuyLamports);
-  let firstTime: number | null = null;
-  let nowTime = 0;
-  let filled = 0;
+  let t0: number | null = null;
+  let clock = 0;
+  let fills = 0;
 
   /** How many pieces to split an order into now: baseSplit, more when the fill count lags its pace. */
-  function pieces(): number {
-    if (firstTime === null) return P.baseSplit;
-    const elapsed = Math.max(0, Math.min(P.windowSeconds, nowTime - firstTime));
+  function splitCount(): number {
+    if (t0 === null) return P.baseSplit;
+    const elapsed = Math.max(0, Math.min(P.windowSeconds, clock - t0));
     const due = (P.fillTarget * elapsed) / P.windowSeconds;
-    if (filled >= due) return P.baseSplit;
-    const behind = due - filled;
+    if (fills >= due) return P.baseSplit;
+    const behind = due - fills;
     return Math.min(P.maxSplit, P.baseSplit + (behind > P.fillTarget * 0.15 ? 2 : 1));
   }
 
   /** Sell all of `tokens` as k orders in one reply. */
-  function sellOrders(mint: Pubkey, tokens: bigint, k: number, room: number): OrderInput[] {
+  function splitSell(mint: Pubkey, tokens: bigint, k: number, room: number): OrderInput[] {
     const n = BigInt(Math.max(1, Math.min(k, room)));
     const out: OrderInput[] = [];
     const piece = tokens / n;
@@ -249,7 +246,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
   }
 
   /** Buy `amount` lamports as up to k orders in one reply (pieces of at least minPieceLamports). */
-  function buyOrders(mint: Pubkey, amount: bigint, k: number, room: number): OrderInput[] {
+  function splitBuy(mint: Pubkey, amount: bigint, k: number, room: number): OrderInput[] {
     let n = BigInt(Math.max(1, Math.min(k, room)));
     const minPiece = BigInt(P.minPieceLamports);
     while (n > 1n && amount / n < minPiece) n -= 1n;
@@ -262,11 +259,11 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
     return out;
   }
 
-  /** Fold this batch's events into the per-coin tapes. */
-  function readEvents(batch: Batch): void {
+  /** Fold this batch's events into the per-launch tapes. */
+  function ingest(batch: Batch): void {
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        coins.set(e.mint, {
+        launches.set(e.mint, {
           mint: e.mint,
           createSlot: e.slot,
           creator: e.creator,
@@ -290,71 +287,71 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           complete: false,
         });
       } else if (e.event === 'TradeEvent') {
-        const c = coins.get(e.mint);
-        if (c === undefined) continue;
+        const launch = launches.get(e.mint);
+        if (launch === undefined) continue;
         const sol = BigInt(e.sol_amount);
-        c.trades += 1;
-        c.lastTradeSlot = e.slot;
-        c.recent.push({ slot: e.slot, isBuy: e.is_buy, sol, user: e.user });
-        const isDev = e.user === c.creator;
+        launch.trades += 1;
+        launch.lastTradeSlot = e.slot;
+        launch.recent.push({ slot: e.slot, isBuy: e.is_buy, sol, user: e.user });
+        const isDev = e.user === launch.creator;
         if (e.is_buy) {
-          c.bought += sol;
-          if (isDev && e.slot === c.createSlot) c.devBuy += sol;
-          else if (!isDev) c.buyers.add(e.user);
+          launch.bought += sol;
+          if (isDev && e.slot === launch.createSlot) launch.devBuy += sol;
+          else if (!isDev) launch.buyers.add(e.user);
         } else if (isDev) {
-          c.devSold = true;
+          launch.devSold = true;
         } else {
-          c.soldByOthers += sol;
+          launch.soldByOthers += sol;
           const rqBefore = BigInt(e.real_quote_reserves) + sol;
           if (rqBefore > 0n) {
             const bps = (sol * BPS) / rqBefore;
-            if (bps > c.bigSellBps) c.bigSellBps = bps;
+            if (bps > launch.bigSellBps) launch.bigSellBps = bps;
           }
         }
       } else {
-        const c = coins.get(e.mint);
-        if (c !== undefined) {
-          c.complete = true;
-          c.done = true;
+        const launch = launches.get(e.mint);
+        if (launch !== undefined) {
+          launch.complete = true;
+          launch.done = true;
         }
       }
     }
   }
 
   /** Net lamports bought minus sold and the distinct buyers, over the last flowWindow slots. */
-  function flow(c: CoinTape, slot: number): { net: bigint; buyers: number } {
+  function recentFlow(launch: Launch, slot: number): { net: bigint; buyers: number } {
     const from = slot - P.flowWindow;
     let drop = 0;
-    while (drop < c.recent.length && c.recent[drop]!.slot <= from) drop++;
-    if (drop > 0) c.recent.splice(0, drop);
+    while (drop < launch.recent.length && launch.recent[drop]!.slot <= from) drop++;
+    if (drop > 0) launch.recent.splice(0, drop);
     let net = 0n;
     const buyers = new Set<Pubkey>();
-    for (const t of c.recent) {
+    for (const t of launch.recent) {
       if (t.isBuy) {
         net += t.sol;
-        if (t.user !== c.creator) buyers.add(t.user);
+        if (t.user !== launch.creator) buyers.add(t.user);
       } else net -= t.sol;
     }
     return { net, buyers: buyers.size };
   }
 
-  function hasPendingBuy(state: BotState, mint: Pubkey): boolean {
+  function hasBuyPending(state: BotState, mint: Pubkey): boolean {
     for (const p of state.pending.values()) if (p.order.mint === mint && p.order.side === 'buy') return true;
     return false;
   }
 
-  function hasPendingSell(state: BotState, mint: Pubkey): boolean {
+  function hasSellPending(state: BotState, mint: Pubkey): boolean {
     for (const p of state.pending.values()) if (p.order.mint === mint && p.order.side === 'sell') return true;
     return false;
   }
 
   return {
     onBatch(state, batch) {
-      readEvents(batch);
+      ingest(batch);
       for (const e of batch.events) {
         if (e.block_time === null) continue;
-        if (firstTime === null) firstTime = e.block_time;
-        if (e.block_time > nowTime) nowTime = e.block_time;
+        if (t0 === null) t0 = e.block_time;
+        if (e.block_time > clock) clock = e.block_time;
       }
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
@@ -364,33 +361,33 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
 
       for (const f of batch.fills) {
         if (f.client_id.startsWith('_')) {
-          held.delete(f.mint);
-          selling.delete(f.mint);
+          open.delete(f.mint);
+          exiting.delete(f.mint);
           continue;
         }
-        if (f.status === 'filled') filled += 1;
-        const h = held.get(f.mint);
+        if (f.status === 'filled') fills += 1;
+        const h = open.get(f.mint);
         if (f.status !== 'rejected' && h !== undefined) h.txPaid += BigInt(f.tx_fee_lamports);
         if (f.side === 'buy' && f.status === 'filled' && h === undefined) {
-          held.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n, devSoldAtOpen: coins.get(f.mint)?.devSold ?? false, tookTp1: false });
+          open.set(f.mint, { openedSlot: f.slot, txPaid: BigInt(f.tx_fee_lamports), best: 0n, devSoldAtOpen: launches.get(f.mint)?.devSold ?? false, tookTp1: false });
         }
       }
-      for (const mint of [...selling]) if (!hasPendingSell(state, mint)) selling.delete(mint);
-      for (const mint of [...held.keys()]) {
-        if (!state.positions.has(mint) && !selling.has(mint) && !hasPendingBuy(state, mint)) held.delete(mint);
+      for (const mint of [...exiting]) if (!hasSellPending(state, mint)) exiting.delete(mint);
+      for (const mint of [...open.keys()]) {
+        if (!state.positions.has(mint) && !exiting.has(mint) && !hasBuyPending(state, mint)) open.delete(mint);
       }
-      const k = pieces();
+      const k = splitCount();
 
       // Exits first: every held position is checked against TP / SL / trailing / hold / dev-sell /
       // stale / flow exits before any new entry is considered.
       for (const [mint, pos] of state.positions) {
         if (orders.length >= cap) break;
-        if (selling.has(mint)) continue;
-        const c = coins.get(mint);
-        let h = held.get(mint);
+        if (exiting.has(mint)) continue;
+        const launch = launches.get(mint);
+        let h = open.get(mint);
         if (h === undefined) {
-          h = { openedSlot: state.slot, txPaid: tx, best: 0n, devSoldAtOpen: c?.devSold ?? false, tookTp1: false };
-          held.set(mint, h);
+          h = { openedSlot: state.slot, txPaid: tx, best: 0n, devSoldAtOpen: launch?.devSold ?? false, tookTp1: false };
+          open.set(mint, h);
         }
         let mk = marks.get(mint);
         if (mk === undefined) {
@@ -398,7 +395,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           if (cv === undefined) continue;
           mk = { vq: cv.virtual_quote_reserves, vt: cv.virtual_token_reserves };
         }
-        const value = sellValue(pos.token_amount, mk.vq, mk.vt) - tx;
+        const value = netProceeds(pos.token_amount, mk.vq, mk.vt) - tx;
         const basis = pos.cost_lamports + h.txPaid;
         if (value > h.best) h.best = value;
         let exit = false;
@@ -407,10 +404,10 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
             const part = (pos.token_amount * BigInt(P.tp1PartBps)) / BPS;
             if (part > 0n && part < pos.token_amount) {
               orders.push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10_000 });
-              selling.add(mint);
+              exiting.add(mint);
               h.tookTp1 = true;
               h.best = 0n;
-              if (c !== undefined) c.done = true;
+              if (launch !== undefined) launch.done = true;
               continue;
             }
           }
@@ -420,88 +417,88 @@ export function createStrategy(params: Params = DEFAULT_PARAMS): Strategy {
           if (h.best * BPS >= basis * (BPS + BigInt(P.trailArmBps)) && value * BPS <= h.best * (BPS - BigInt(P.trailBps))) exit = true;
         }
         if (state.slot - h.openedSlot >= P.maxHold) exit = true;
-        if (c !== undefined) {
-          if (P.exitOnDevSell && c.devSold && !h.devSoldAtOpen) exit = true;
-          if (state.slot - c.lastTradeSlot >= P.staleSlots) exit = true;
-          if (flow(c, state.slot).net < -BigInt(P.exitFlowLamports)) exit = true;
+        if (launch !== undefined) {
+          if (P.exitOnDevSell && launch.devSold && !h.devSoldAtOpen) exit = true;
+          if (state.slot - launch.lastTradeSlot >= P.staleSlots) exit = true;
+          if (recentFlow(launch, state.slot).net < -BigInt(P.exitFlowLamports)) exit = true;
         }
         if (!exit) continue;
-        orders.push(...sellOrders(mint, pos.token_amount, k, cap - orders.length));
-        selling.add(mint);
-        if (c !== undefined) c.done = true;
+        orders.push(...splitSell(mint, pos.token_amount, k, cap - orders.length));
+        exiting.add(mint);
+        if (launch !== undefined) launch.done = true;
       }
 
       // Entries and adds.
       let free = state.freeCashLamports() - tx * BigInt(orders.length);
       // Leave room in the reply for the split pieces of an exit next to new buys.
-      let open = state.committedPositionCount();
-      for (const c of coins.values()) {
+      let openCount = state.committedPositionCount();
+      for (const launch of launches.values()) {
         if (orders.length >= cap) break;
-        if (c.done || c.complete) continue;
-        const age = state.slot - c.createSlot;
-        const isAdd = c.buysSent > 0;
+        if (launch.done || launch.complete) continue;
+        const age = state.slot - launch.createSlot;
+        const isAdd = launch.buysSent > 0;
         if (!isAdd && age > P.maxAge) {
-          c.done = true;
+          launch.done = true;
           continue;
         }
         if (age < P.minAge) continue;
         if (isAdd) {
-          if (c.buysSent > P.maxAdds) continue;
-          if (!state.positions.has(c.mint) || selling.has(c.mint) || hasPendingBuy(state, c.mint)) continue;
-        } else if (open >= state.hello.caps.max_open_positions) continue;
-        const curve = state.curves.get(c.mint);
+          if (launch.buysSent > P.maxAdds) continue;
+          if (!state.positions.has(launch.mint) || exiting.has(launch.mint) || hasBuyPending(state, launch.mint)) continue;
+        } else if (openCount >= state.hello.caps.max_open_positions) continue;
+        const curve = state.curves.get(launch.mint);
         if (curve === undefined || curve.complete) continue;
-        if (c.devSold && (P.skipDevSold || isAdd)) {
-          if (!isAdd) c.done = true;
+        if (launch.devSold && (P.skipDevSold || isAdd)) {
+          if (!isAdd) launch.done = true;
           continue;
         }
         const vq = curve.virtual_quote_reserves;
         const vt = curve.virtual_token_reserves;
         if (isAdd) {
           // A second tranche once the launch has shown it is not an instant dump.
-          if (state.slot - c.lastBuySlot < P.addDelay) continue;
-          if (vq * c.lastBuyVt * BPS < c.lastBuyVq * vt * BigInt(10_000 + P.addStepBps)) continue;
-          if (flow(c, state.slot).net < BigInt(P.addMinFlowLamports)) continue;
-          const maxAdd = state.maxBuyLamports(c.mint);
+          if (state.slot - launch.lastBuySlot < P.addDelay) continue;
+          if (vq * launch.lastBuyVt * BPS < launch.lastBuyVq * vt * BigInt(10_000 + P.addStepBps)) continue;
+          if (recentFlow(launch, state.slot).net < BigInt(P.addMinFlowLamports)) continue;
+          const maxAdd = state.maxBuyLamports(launch.mint);
           const want = BigInt(P.addLamports);
           const amount = want < maxAdd ? want : maxAdd;
           if (amount < minBuy || free < amount + tx * 6n) continue;
-          const add = buyOrders(c.mint, amount, k, cap - orders.length);
+          const add = splitBuy(launch.mint, amount, k, cap - orders.length);
           orders.push(...add);
           free -= amount + tx * BigInt(add.length);
-          c.buysSent += 1;
-          c.spentSent += amount;
-          c.lastBuyVq = vq;
-          c.lastBuyVt = vt;
-          c.lastBuySlot = state.slot;
+          launch.buysSent += 1;
+          launch.spentSent += amount;
+          launch.lastBuyVq = vq;
+          launch.lastBuyVt = vt;
+          launch.lastBuySlot = state.slot;
           continue;
         }
         // Rug filter: the launch must look like a real one, not a creator dump in waiting.
         const rq = curve.real_quote_reserves;
         if (rq < BigInt(P.minRealSol) || rq > BigInt(P.maxRealSol)) continue;
-        if (c.devBuy < BigInt(P.minDevBuy) || c.devBuy > BigInt(P.maxDevBuy)) continue;
-        if (c.trades < P.minTrades || c.buyers.size < P.minBuyers || c.buyers.size > P.maxBuyers) continue;
-        if (c.bought > 0n && c.soldByOthers * BPS > c.bought * BigInt(P.maxSellRatioBps)) continue;
-        if (c.bigSellBps > BigInt(P.maxBigSellBps)) continue;
-        const runup = (vq * c.vt0 * BPS) / (vt * c.vq0);
+        if (launch.devBuy < BigInt(P.minDevBuy) || launch.devBuy > BigInt(P.maxDevBuy)) continue;
+        if (launch.trades < P.minTrades || launch.buyers.size < P.minBuyers || launch.buyers.size > P.maxBuyers) continue;
+        if (launch.bought > 0n && launch.soldByOthers * BPS > launch.bought * BigInt(P.maxSellRatioBps)) continue;
+        if (launch.bigSellBps > BigInt(P.maxBigSellBps)) continue;
+        const runup = (vq * launch.vt0 * BPS) / (vt * launch.vq0);
         if (runup > BigInt(P.maxRunupBps) || runup < BigInt(P.minRunupBps)) continue;
-        const fl = flow(c, state.slot);
+        const fl = recentFlow(launch, state.slot);
         if (fl.net < BigInt(P.minFlowLamports) || fl.buyers < P.minRecentBuyers) continue;
-        const room = stake - c.spentSent;
+        const room = stake - launch.spentSent;
         if (room < minBuy) continue;
-        const maxBuy = state.maxBuyLamports(c.mint);
+        const maxBuy = state.maxBuyLamports(launch.mint);
         const amount = room < maxBuy ? room : maxBuy;
         if (amount < minBuy) continue;
         if (free < amount + tx * 6n) continue;
-        const buys = buyOrders(c.mint, amount, k, cap - orders.length);
+        const buys = splitBuy(launch.mint, amount, k, cap - orders.length);
         orders.push(...buys);
         free -= amount + tx * BigInt(buys.length);
-        c.buysSent += 1;
-        c.spentSent += amount;
-        c.lastBuyVq = vq;
-        c.lastBuyVt = vt;
-        c.lastBuySlot = state.slot;
-        open += 1;
+        launch.buysSent += 1;
+        launch.spentSent += amount;
+        launch.lastBuyVq = vq;
+        launch.lastBuyVt = vt;
+        launch.lastBuySlot = state.slot;
+        openCount += 1;
       }
       return orders;
     },
